@@ -1,0 +1,89 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // --- Helper Functions ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+    
+    // Robust Admin Check: ensures user doc exists before accessing data
+    function isAdmin() {
+      return isSignedIn() 
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isAdmin == true;
+    }
+
+    // --- Users Collection ---
+    match /users/{userId} {
+      allow read: if true;
+      allow create: if isSignedIn();
+      // Users can update own profile except restricted fields. Admins can update all.
+      allow update: if isAdmin() 
+                    || (isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isVerified', 'isAdmin']));
+    }
+
+    // --- Posts Collection ---
+    match /posts/{postId} {
+      allow read: if true;
+      // Allow creation by anyone (signed in or guest if app allows)
+      allow create: if true; 
+      
+      // Split update/delete logic
+      allow delete: if isOwner(resource.data.authorId) || isAdmin();
+      
+      // Allow update if:
+      // 1. Owner/Admin (Full control)
+      // 2. OR Any Signed In User updating ONLY reactions (Likes)
+      allow update: if isOwner(resource.data.authorId) || isAdmin() 
+                    || (isSignedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'commentCount']));
+      
+      match /comments/{commentId} {
+        allow read: if true;
+        allow create: if isSignedIn();
+        allow delete: if isOwner(resource.data.authorId) || isAdmin();
+      }
+    }
+
+    // --- Notifications Collection (Personal) ---
+    match /notifications/{notificationId} {
+      // READ: Only recipient can read their own notifications
+      allow read: if isSignedIn() && resource.data.recipientId == request.auth.uid;
+      
+      // CREATE: Anyone can create a notification (e.g. I like your post -> I create a notif for you)
+      allow create: if isSignedIn(); 
+      
+      // UPDATE/DELETE: Recipient can mark as read or delete
+      allow update, delete: if isSignedIn() && resource.data.recipientId == request.auth.uid;
+    }
+
+    // --- Announcements Collection (Global Notifications) ---
+    match /announcements/{announcementId} {
+      allow read: if true; // Everyone can see global alerts
+      allow create, update, delete: if isAdmin(); // Only Admin can send
+    }
+
+    // --- Chats Collection ---
+    match /chats/{chatId} {
+      allow read: if isSignedIn() && request.auth.uid in resource.data.participants;
+      allow create: if isSignedIn();
+      allow update: if isSignedIn() && request.auth.uid in resource.data.participants;
+      
+      match /messages/{messageId} {
+        // Simple check: Must be signed in. 
+        allow read, create: if isSignedIn(); 
+      }
+    }
+    
+    // --- Relationships ---
+    match /relationships/{relId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.followerId == request.auth.uid;
+      allow delete: if isSignedIn() && resource.data.followerId == request.auth.uid;
+    }
+  }
+}
